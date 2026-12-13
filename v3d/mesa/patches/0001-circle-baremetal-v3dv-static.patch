@@ -1,0 +1,118 @@
+diff --git a/src/broadcom/cle/v3d_decoder.c b/src/broadcom/cle/v3d_decoder.c
+index 42fac9d..893d9a5 100644
+--- a/src/broadcom/cle/v3d_decoder.c
++++ b/src/broadcom/cle/v3d_decoder.c
+@@ -32,9 +32,9 @@
+ #include <string.h>
+ #ifdef WITH_LIBEXPAT
+ #include <expat.h>
++#include <zlib.h>
+ #endif
+ #include <inttypes.h>
+-#include <zlib.h>
+ 
+ #include <util/log.h>
+ #include <util/macros.h>
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index e7479f5..11e7259 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -116,7 +116,7 @@ foreach ver : v3d_versions
+ )
+ endforeach
+ 
+-libvulkan_broadcom = shared_library(
++libvulkan_broadcom = library(
+   'vulkan_broadcom',
+   [libv3dv_files, v3dv_entrypoints, v3dv_drirc, sha1_h],
+   include_directories : [
+diff --git a/src/util/build_id.c b/src/util/build_id.c
+index 78d6398..2762353 100644
+--- a/src/util/build_id.c
++++ b/src/util/build_id.c
+@@ -25,6 +25,59 @@
+ #include "hex.h"
+ 
+ #if HAVE_BUILD_ID
++#if defined(__CIRCLE_V3D__)
++#include <assert.h>
++#include <stddef.h>
++#include <string.h>
++
++struct build_id_note {
++   uint8_t build_id[BUILD_ID_EXPECTED_HASH_LENGTH];
++};
++
++static struct build_id_note circle_v3d_build_id;
++static int circle_v3d_build_id_ready = 0;
++
++const struct build_id_note *
++build_id_find_nhdr_for_addr(const void *addr)
++{
++   (void)addr;
++   if (!circle_v3d_build_id_ready) {
++      blake3_hasher hasher;
++      uint8_t digest[BLAKE3_KEY_LEN];
++      static const char tag[] = "circle-v3d-mesa-" PACKAGE_VERSION;
++      _mesa_blake3_init(&hasher);
++      _mesa_blake3_update(&hasher, tag, sizeof(tag) - 1);
++      _mesa_blake3_final(&hasher, digest);
++      memcpy(circle_v3d_build_id.build_id, digest, BUILD_ID_EXPECTED_HASH_LENGTH);
++      circle_v3d_build_id_ready = 1;
++   }
++   return &circle_v3d_build_id;
++}
++
++unsigned
++build_id_length(const struct build_id_note *note)
++{
++   (void)note;
++   return BUILD_ID_EXPECTED_HASH_LENGTH;
++}
++
++const uint8_t *
++build_id_data(const struct build_id_note *note)
++{
++   return note->build_id;
++}
++
++void
++copy_build_id_to_sha1(uint8_t sha1[BLAKE3_KEY_LEN],
++                      const struct build_id_note *note)
++{
++   unsigned length = build_id_length(note);
++   assert(length <= BLAKE3_KEY_LEN);
++   memcpy(sha1, build_id_data(note), length);
++   memset(sha1 + length, 0, BLAKE3_KEY_LEN - length);
++}
++
++#else /* !__CIRCLE_V3D__ */
+ #include <dlfcn.h>
+ #include <stddef.h>
+ #include <string.h>
+@@ -200,6 +253,7 @@ copy_build_id_to_sha1(uint8_t sha1[BLAKE3_KEY_LEN],
+    memset(sha1 + length, 0, BLAKE3_KEY_LEN - length);
+ }
+ 
++#endif /* !__CIRCLE_V3D__ */
+ #endif
+ 
+ void
+diff --git a/src/util/build_id.h b/src/util/build_id.h
+index ec319da..3e7d60d 100644
+--- a/src/util/build_id.h
++++ b/src/util/build_id.h
+@@ -26,11 +26,11 @@
+ 
+ #include "detect_os.h"
+ 
+-#if defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE
++#if defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE || defined(__CIRCLE_V3D__)
+ #define HAVE_BUILD_ID 1
+ #else
+ #define HAVE_BUILD_ID 0
+-#endif /* defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE */
++#endif /* defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE || defined(__CIRCLE_V3D__) */
+ 
+ #ifdef __cplusplus
+ extern "C" {

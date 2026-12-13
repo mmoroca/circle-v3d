@@ -1,0 +1,7 @@
+#ifndef _CIRCLE_V3D_POSIX_PTHREAD_H
+#define _CIRCLE_V3D_POSIX_PTHREAD_H
+#ifndef _POSIX_THREAD_PRIORITY_SCHEDULING
+#define _POSIX_THREAD_PRIORITY_SCHEDULING 1
+#endif
+#include_next <pthread.h>
+#endif

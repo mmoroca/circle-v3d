@@ -1,0 +1,7 @@
+prefix=${pcfiledir}/..
+includedir=${prefix}/include
+
+Name: libdrm
+Description: Bare-metal Circle V3D DRM shim
+Version: 2.4.124
+Cflags: -I${includedir} -I${includedir}/libdrm
