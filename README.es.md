@@ -13,7 +13,7 @@ Al igual que [circle-stdlib](https://github.com/smuehlst/circle-stdlib), `circle
 | Objetivo / Subsistema | Estado | Notas |
 |---|---|---|
 | **Pi 4 / Pi 400 (V3D 4.2, AArch64)** | **Verificado en hardware real (Pi 4B y Pi 400)** | MMU, BOs, IRQs GIC, BCL/RCL, mipmaps TFU, 0 fallos MMU |
-| **Pi 5 (V3D 7.1, AArch64)** | **Arranca y renderiza en Pi 5 real (`V3D 7.1.7.0`)** | Requiere `[pi5] framebuffer_depth=32` + `framebuffer_ignore_alpha=1` en `config.txt` para zero-copy de 32 bits (fallback automático a RGB565 de 16 bits si faltan) |
+| **Pi 5 (V3D 7.1, AArch64)** | **Verificado en Pi 5 real (`V3D 7.1.7.0`, `1209,6 pts`)** | Requiere `[pi5] framebuffer_depth=32` + `framebuffer_ignore_alpha=1` en `config.txt` para zero-copy de 32 bits (fallback automático a RGB565 de 16 bits si faltan) |
 | **Vulkan 1.3 (`v3dv` + Circle WSI)** | **Verificado en Pi 400** | Cargador estático de 215 funciones, `VK_KHR_swapchain` zero-copy |
 | **OpenGL ES 3.1 / OpenGL (`v3d` + Circle EGL 1.5)** | **Verificado en Pi 4B y Pi 400** | Compilación en placa GLSL ES 3.00 → NIR → VIR → QPU (~47 ms), scanout zero-copy, mipmaps TFU por hardware |
 | **HUD de rendimiento (`CV3DPerfHud`)** | **Verificado en Pi 400** | FPS, mínimo, CPU/GPU ms, ARM/V3D MHz, °C SoC, RAM, fallos MMU y gráfica de 64 frames |

@@ -880,6 +880,7 @@ TShutdownMode CKernel::Run (void)
 
 	uint64_t tPrev = CTimer::GetClockTicks64 ();
 	uint32_t frameIdx = 0U;
+	bool     bResultsDrawn = false;
 
 	for (;;)
 	{
@@ -899,8 +900,9 @@ TShutdownMode CKernel::Run (void)
 		if (m_bStartBenchReq)
 		{
 			m_bStartBenchReq = FALSE;
-			mode         = ModeBenchWarmup;
-			curScene     = BENCH_SCENE_DRAWCALLS;
+			mode          = ModeBenchWarmup;
+			bResultsDrawn = false;
+			curScene      = BENCH_SCENE_DRAWCALLS;
 			cam          = { 0.0f, 0.0f, 1.0f };
 			simTime      = 0.0f;
 			bPaused      = false;
@@ -917,8 +919,9 @@ TShutdownMode CKernel::Run (void)
 			m_bCloseResultsReq = FALSE;
 			if (mode != ModeInteractive)
 			{
-				mode     = ModeInteractive;
-				bVsyncOn = true;
+				mode          = ModeInteractive;
+				bResultsDrawn = false;
+				bVsyncOn      = true;
 				eglSwapInterval (dpy, 1);
 				RefreshHudStrings ();
 			}
@@ -929,8 +932,9 @@ TShutdownMode CKernel::Run (void)
 			m_nSceneJumpReq = -1;
 			if (req < (int) BENCH_SCENE_COUNT)
 			{
-				curScene = (TBenchSceneId) req;
-				mode     = ModeInteractive;
+				curScene      = (TBenchSceneId) req;
+				mode          = ModeInteractive;
+				bResultsDrawn = false;
 				RefreshHudStrings ();
 			}
 		}
@@ -939,8 +943,9 @@ TShutdownMode CKernel::Run (void)
 			const int step = m_nSceneStepReq;
 			m_nSceneStepReq = 0;
 			int next = ((int) curScene + step + (int) BENCH_SCENE_COUNT) % (int) BENCH_SCENE_COUNT;
-			curScene = (TBenchSceneId) next;
-			mode     = ModeInteractive;
+			curScene      = (TBenchSceneId) next;
+			mode          = ModeInteractive;
+			bResultsDrawn = false;
 			RefreshHudStrings ();
 		}
 		if (m_bToggleHudReq)
@@ -996,6 +1001,24 @@ TShutdownMode CKernel::Run (void)
 				if (cam.distScale < 0.45f) { cam.distScale = 0.45f; }
 				if (cam.distScale > 2.2f)  { cam.distScale = 2.2f; }
 			}
+		}
+
+		// On single-buffered displays (e.g. Raspberry Pi 5), re-rendering the
+		// 3D background every frame overwrites the CPU-drawn results window on
+		// the visible front buffer and causes heavy flicker. Render the results
+		// screen once and keep it static until the user presses a key.
+		if (mode == ModeBenchResults && bResultsDrawn)
+		{
+			m_Timer.MsDelay (16);
+			PollUSBInput ();
+			if ((frameIdx & 15U) == 0U)
+			{
+#ifndef QEMU_V3D_MOCK
+				m_CPUThrottle.Update ();
+#endif
+			}
+			++frameIdx;
+			continue;
 		}
 
 		const uint64_t tFrameStart = CTimer::GetClockTicks64 ();
@@ -1065,6 +1088,11 @@ TShutdownMode CKernel::Run (void)
 
 		eglSwapBuffers (dpy, surf);
 
+		if (mode == ModeBenchResults)
+		{
+			bResultsDrawn = true;
+		}
+
 		const uint64_t tFrameEnd = CTimer::GetClockTicks64 ();
 
 		// Advance auto-benchmark state machine
@@ -1123,8 +1151,9 @@ TShutdownMode CKernel::Run (void)
 							(double) compositeScore,
 							(unsigned) resArmMhz, (unsigned) resV3dMhz,
 							(unsigned) nW, (unsigned) nH);
-					mode     = ModeBenchResults;
-					bVsyncOn = true;
+					mode          = ModeBenchResults;
+					bResultsDrawn = false;
+					bVsyncOn      = true;
 					eglSwapInterval (dpy, 1);
 				}
 			}
