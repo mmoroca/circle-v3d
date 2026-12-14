@@ -39,6 +39,7 @@ public:
 	static constexpr uint32_t kBarHeight  = 58U;
 
 	CV3DPerfHud (void);
+	~CV3DPerfHud (void);
 
 	// Optional hardware binding for live V3D clock and MMU fault count.
 	void BindDevice (const CV3DDevice *pDevice);
@@ -114,6 +115,9 @@ private:
 	uint32_t m_V3dMhz;
 	uint32_t m_TempMilliC;
 	uint32_t m_FreeRamMiB;
+
+	uint32_t *m_pScratch;
+	uint32_t  m_nScratchPixels;
 };
 
 #endif

@@ -29,9 +29,116 @@
 #include <circle/memio.h>
 #include <circle/synchronize.h>
 #include <circle/util.h>
+#if AARCH == 64
+#include <circle/armv8mmu.h>
+#include <circle/translationtable64.h>
+#endif
 #include <assert.h>
 
 static const char FromV3D[] = "v3d";
+
+#if AARCH == 64
+// Unused MAIR_EL1 slot 3 programmed to 0x44 (Outer/Inner Normal Non-Cacheable,
+// i.e. ARM64 Write-Combine — identical to Linux pgprot_writecombine for V3D BOs).
+#define V3D_ATTRINDX_WC		3U
+#define V3D_MAIR_NORMAL_NC	0x44ULL
+#define V3D_WC_POOL_MB_LARGE	128U
+#define V3D_WC_POOL_MB_SMALL	64U
+
+static boolean SetRangeMmuAttributes64 (uintptr ulBase, size_t nBytes,
+					u32 nAttrIndx, u32 nShareability)
+{
+	if ((ulBase & (ARMV8MMU_LEVEL3_PAGE_SIZE - 1U)) != 0U ||
+	    (nBytes & (ARMV8MMU_LEVEL3_PAGE_SIZE - 1U)) != 0U ||
+	    nBytes == 0U)
+	{
+		return FALSE;
+	}
+
+	u64 nSctlr = 0ULL;
+	u64 nTcr   = 0ULL;
+	u64 nTtbr0 = 0ULL;
+	asm volatile ("mrs %0, sctlr_el1" : "=r" (nSctlr));
+	asm volatile ("mrs %0, tcr_el1"   : "=r" (nTcr));
+	asm volatile ("mrs %0, ttbr0_el1" : "=r" (nTtbr0));
+
+	if ((nSctlr & SCTLR_EL1_M) == 0ULL)
+	{
+		return FALSE;
+	}
+	if (((nTcr & TCR_EL1_TG0__MASK) >> TCR_EL1_TG0__SHIFT) != TCR_EL1_TG0_64KB)
+	{
+		return FALSE;
+	}
+
+	const uintptr ulL2Base = (uintptr) (nTtbr0 & 0x0000FFFFFFFF0000ULL);
+	if (ulL2Base == 0U)
+	{
+		return FALSE;
+	}
+
+	TARMV8MMU_LEVEL2_DESCRIPTOR *pL2 = (TARMV8MMU_LEVEL2_DESCRIPTOR *) ulL2Base;
+	const size_t nPages = nBytes / ARMV8MMU_LEVEL3_PAGE_SIZE;
+
+	// Pass 1: validate every L2/L3 entry before mutating any descriptor.
+	for (size_t i = 0U; i < nPages; ++i)
+	{
+		const u64 nAddr  = (u64) ulBase + (u64) i * ARMV8MMU_LEVEL3_PAGE_SIZE;
+		const u64 nL2Idx = nAddr >> 29;
+		const u64 nL3Idx = (nAddr >> 16) & (ARMV8MMU_TABLE_ENTRIES - 1U);
+
+		if (pL2[nL2Idx].Table.Value11 != 3U)
+		{
+			return FALSE;
+		}
+		TARMV8MMU_LEVEL3_DESCRIPTOR *pL3 =
+			(TARMV8MMU_LEVEL3_DESCRIPTOR *) ((u64) pL2[nL2Idx].Table.TableAddress << 16);
+		if (pL3 == 0 ||
+		    pL3[nL3Idx].Page.Value11 != 3U ||
+		    pL3[nL3Idx].Page.OutputAddress != ARMV8MMUL3PAGEADDR (nAddr))
+		{
+			return FALSE;
+		}
+	}
+
+	// Ensure MAIR_EL1 slot 3 holds Normal Non-Cacheable (0x44) before referencing it.
+	if (nAttrIndx == V3D_ATTRINDX_WC)
+	{
+		u64 nMair = 0ULL;
+		asm volatile ("mrs %0, mair_el1" : "=r" (nMair));
+		nMair = (nMair & ~(0xFFULL << (V3D_ATTRINDX_WC * 8U))) |
+			(V3D_MAIR_NORMAL_NC << (V3D_ATTRINDX_WC * 8U));
+		asm volatile ("msr mair_el1, %0" : : "r" (nMair) : "memory");
+		DataSyncBarrier ();
+		InstructionSyncBarrier ();
+	}
+
+	// Flush and discard any cached lines in this address range prior to changing
+	// cacheability so no dirty write-back lines can later overwrite WC DRAM.
+	CleanAndInvalidateDataCacheRange ((u64) ulBase, (u64) nBytes);
+
+	// Pass 2: update L3 descriptors and clean each modified PTE cache line.
+	for (size_t i = 0U; i < nPages; ++i)
+	{
+		const u64 nAddr  = (u64) ulBase + (u64) i * ARMV8MMU_LEVEL3_PAGE_SIZE;
+		const u64 nL2Idx = nAddr >> 29;
+		const u64 nL3Idx = (nAddr >> 16) & (ARMV8MMU_TABLE_ENTRIES - 1U);
+
+		TARMV8MMU_LEVEL3_DESCRIPTOR *pL3 =
+			(TARMV8MMU_LEVEL3_DESCRIPTOR *) ((u64) pL2[nL2Idx].Table.TableAddress << 16);
+		pL3[nL3Idx].Page.AttrIndx = nAttrIndx & 7U;
+		pL3[nL3Idx].Page.SH       = nShareability & 3U;
+		CleanDataCacheRange ((u64) (uintptr) &pL3[nL3Idx], sizeof (pL3[nL3Idx]));
+	}
+
+	DataSyncBarrier ();
+	asm volatile ("tlbi vmalle1" : : : "memory");
+	DataSyncBarrier ();
+	InstructionSyncBarrier ();
+
+	return TRUE;
+}
+#endif
 
 struct TPropertyTagClockState
 {
@@ -110,7 +217,16 @@ CV3DDevice::CV3DDevice (CInterruptSystem *pInterruptSystem)
 	m_pPageTable (0),
 	m_pScratchRaw (0),
 	m_pScratchPage (0),
+	m_pWcPoolRaw (0),
+	m_pWcPoolBase (0),
+	m_nWcPoolPages (0),
+	m_bWcPoolReady (FALSE),
+	m_pPoolFreeSpans (0),
+	m_nPoolFreeSpanCount (0),
+	m_pFreeSpans (0),
 	m_nFreeSpanCount (0),
+	m_nNextBoHint (0),
+	m_pBOs (0),
 	m_bBinDone (FALSE),
 	m_bRenderDone (FALSE),
 	m_bTfuDone (FALSE),
@@ -126,11 +242,16 @@ CV3DDevice::CV3DDevice (CInterruptSystem *pInterruptSystem)
 	m_nLastMmuFaultAddr (0),
 	m_nLastMmuFaultId (0),
 	m_nLastMmuFaultSts (0),
-	m_nResetCounter (0)
+	m_nResetCounter (0),
+	m_nSubmitClCount (0),
+	m_nCreateBoCount (0),
+	m_nActiveBoCount (0),
+	m_nTotalBclUs (0),
+	m_nTotalRclUs (0),
+	m_nTotalCleanUs (0),
+	m_nTotalMmuFlushUs (0)
 {
 	memset (&m_Info, 0, sizeof m_Info);
-	memset (m_BOs, 0, sizeof m_BOs);
-	memset (m_FreeSpans, 0, sizeof m_FreeSpans);
 }
 
 CV3DDevice::~CV3DDevice (void)
@@ -534,16 +655,37 @@ boolean CV3DDevice::Initialize (void)
 					V3D_EXPECTED_GEN / 10U, V3D_EXPECTED_GEN % 10U);
 	}
 
+	if (m_pBOs == 0)
+	{
+		m_pBOs = (TV3DBufferObject *) CMemorySystem::HeapAllocate (
+			sizeof (TV3DBufferObject) * V3D_MAX_BOS, HEAP_ANY);
+	}
+	if (m_pFreeSpans == 0)
+	{
+		m_pFreeSpans = (TVASpan *) CMemorySystem::HeapAllocate (
+			sizeof (TVASpan) * V3D_MAX_VA_SPANS, HEAP_ANY);
+	}
+	if (m_pBOs == 0 || m_pFreeSpans == 0)
+	{
+		CLogger::Get ()->Write (FromV3D, LogError, "Out of memory allocating V3D BO/VA tables");
+		return FALSE;
+	}
+	memset (m_pBOs, 0, sizeof (TV3DBufferObject) * V3D_MAX_BOS);
+	memset (m_pFreeSpans, 0, sizeof (TVASpan) * V3D_MAX_VA_SPANS);
+
 	InitHardwareState ();
 	InitVAAllocator ();
+	InitWcPool ();
 
 	if (!InitMMU ())
 	{
+		ShutdownWcPool ();
 		return FALSE;
 	}
 
 	if (!ConnectIRQs ())
 	{
+		ShutdownWcPool ();
 		return FALSE;
 	}
 
@@ -553,11 +695,12 @@ boolean CV3DDevice::Initialize (void)
 
 	CLogger::Get ()->Write (FromV3D, LogNotice,
 				"V3D %u.%u (rev %u) ready: %u core, %u slice, %u QPU, %u TMU, "
-				"MMU PA=%u-bit VA=%u-bit, clk=%u MHz",
+				"MMU PA=%u-bit VA=%u-bit, clk=%u MHz, WC pool=%u MiB",
 				m_Info.nVer / 10U, m_Info.nVer % 10U, m_Info.nRev,
 				m_Info.nCores, m_Info.nSlices, m_Info.nQpus, m_Info.nTmus,
 				m_Info.nPaWidth, m_Info.nVaWidth,
-				m_Info.nClockRateHz / 1000000U);
+				m_Info.nClockRateHz / 1000000U,
+				m_bWcPoolReady ? (m_nWcPoolPages >> 8) : 0U);
 
 	return TRUE;
 }
@@ -577,17 +720,31 @@ void CV3DDevice::Shutdown (void)
 	SuspendSMS ();
 	PowerOffHardware ();
 
-	for (u32 i = 0U; i < V3D_MAX_BOS; ++i)
+	if (m_pBOs != 0)
 	{
-		if (m_BOs[i].nHandle != 0U)
+		for (u32 i = 0U; i < V3D_MAX_BOS; ++i)
 		{
-			if (!m_BOs[i].bImported && m_BOs[i].pRawAlloc != 0)
+			if (m_pBOs[i].nHandle != 0U)
 			{
-				CMemorySystem::HeapFree (m_BOs[i].pRawAlloc);
+				if (!m_pBOs[i].bImported && !m_pBOs[i].bNonCacheable && m_pBOs[i].pRawAlloc != 0)
+				{
+					CMemorySystem::HeapFree (m_pBOs[i].pRawAlloc);
+				}
+				memset (&m_pBOs[i], 0, sizeof m_pBOs[i]);
 			}
-			memset (&m_BOs[i], 0, sizeof m_BOs[i]);
 		}
+		CMemorySystem::HeapFree (m_pBOs);
+		m_pBOs = 0;
 	}
+
+	if (m_pFreeSpans != 0)
+	{
+		CMemorySystem::HeapFree (m_pFreeSpans);
+		m_pFreeSpans = 0;
+		m_nFreeSpanCount = 0U;
+	}
+
+	ShutdownWcPool ();
 
 	if (m_pPageTableRaw != 0)
 	{
@@ -684,6 +841,8 @@ boolean CV3DDevice::ProgramMMUPageTable (void)
 
 boolean CV3DDevice::FlushMMU (void)
 {
+	const u64 nT0 = CTimer::GetClockTicks64 ();
+
 	WriteHub (V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_FLUSH | V3D_MMUC_CONTROL_ENABLE);
 	if (!PollUntilClear ((uintptr) V3D_HUB_BASE + V3D_MMUC_CONTROL,
 			     V3D_MMUC_CONTROL_FLUSHING, 100000))
@@ -700,26 +859,153 @@ boolean CV3DDevice::FlushMMU (void)
 		return FALSE;
 	}
 
+	const u64 nT1 = CTimer::GetClockTicks64 ();
+	if (nT1 >= nT0)
+	{
+		m_nTotalMmuFlushUs += (nT1 - nT0);
+	}
+
 	return TRUE;
 }
 
 void CV3DDevice::InitVAAllocator (void)
 {
 	// Never allocate page 0: V3D treats GPU VA 0 as "disabled" in several units.
-	m_FreeSpans[0].nStartPage = 1U;
-	m_FreeSpans[0].nPageCount = V3D_MMU_PT_ENTRIES - 1U;
+	m_pFreeSpans[0].nStartPage = 1U;
+	m_pFreeSpans[0].nPageCount = V3D_MMU_PT_ENTRIES - 1U;
 	m_nFreeSpanCount = 1U;
 }
 
-boolean CV3DDevice::AllocVA (u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage)
+void CV3DDevice::InitWcPool (void)
+{
+	m_pWcPoolRaw         = 0;
+	m_pWcPoolBase        = 0;
+	m_nWcPoolPages       = 0U;
+	m_bWcPoolReady       = FALSE;
+	m_nPoolFreeSpanCount = 0U;
+
+#if AARCH == 64
+	if (m_pPoolFreeSpans == 0)
+	{
+		m_pPoolFreeSpans = (TVASpan *) CMemorySystem::HeapAllocate (
+			sizeof (TVASpan) * V3D_MAX_POOL_SPANS, HEAP_ANY);
+	}
+	if (m_pPoolFreeSpans == 0)
+	{
+		return;
+	}
+	memset (m_pPoolFreeSpans, 0, sizeof (TVASpan) * V3D_MAX_POOL_SPANS);
+
+	CMemorySystem *pMem = CMemorySystem::Get ();
+	const size_t nTotalMem = (pMem != 0) ? pMem->GetMemSize () : 0U;
+	const u32 nPoolMB = (nTotalMem >= (size_t) 1024U * 1024U * 1024U)
+		? V3D_WC_POOL_MB_LARGE
+		: V3D_WC_POOL_MB_SMALL;
+	const size_t nPoolBytes = (size_t) nPoolMB * 1024U * 1024U;
+
+	// Align base to 1 MiB (multiple of both ARMv8 64 KiB L3 granule and V3D 1 MiB
+	// superpages) with extra tail margin so no neighbour heap metadata shares an L3 page.
+	const size_t nAlign = 1024U * 1024U;
+	void *pRaw = CMemorySystem::HeapAllocate (nPoolBytes + nAlign + ARMV8MMU_LEVEL3_PAGE_SIZE,
+						  HEAP_ANY);
+	if (pRaw == 0)
+	{
+		return;
+	}
+
+	const uintptr ulAligned = AlignUp ((uintptr) pRaw, nAlign);
+	if (!SetRangeMmuAttributes64 (ulAligned, nPoolBytes,
+				      V3D_ATTRINDX_WC, ATTRIB_SH_OUTER_SHAREABLE))
+	{
+		CMemorySystem::HeapFree (pRaw);
+		return;
+	}
+
+	m_pWcPoolRaw   = pRaw;
+	m_pWcPoolBase  = (u8 *) ulAligned;
+	m_nWcPoolPages = (u32) (nPoolBytes >> V3D_MMU_PAGE_SHIFT);
+	m_pPoolFreeSpans[0].nStartPage = 0U;
+	m_pPoolFreeSpans[0].nPageCount = m_nWcPoolPages;
+	m_nPoolFreeSpanCount = 1U;
+	m_bWcPoolReady       = TRUE;
+#endif
+}
+
+void CV3DDevice::ShutdownWcPool (void)
+{
+#if AARCH == 64
+	if (m_bWcPoolReady && m_pWcPoolBase != 0 && m_nWcPoolPages > 0U)
+	{
+		const size_t nPoolBytes = (size_t) m_nWcPoolPages << V3D_MMU_PAGE_SHIFT;
+		SetRangeMmuAttributes64 ((uintptr) m_pWcPoolBase, nPoolBytes,
+					 ATTRINDX_NORMAL, ATTRIB_SH_INNER_SHAREABLE);
+	}
+#endif
+	if (m_pWcPoolRaw != 0)
+	{
+		CMemorySystem::HeapFree (m_pWcPoolRaw);
+		m_pWcPoolRaw = 0;
+	}
+	if (m_pPoolFreeSpans != 0)
+	{
+		CMemorySystem::HeapFree (m_pPoolFreeSpans);
+		m_pPoolFreeSpans = 0;
+	}
+	m_pWcPoolBase        = 0;
+	m_nWcPoolPages       = 0U;
+	m_bWcPoolReady       = FALSE;
+	m_nPoolFreeSpanCount = 0U;
+}
+
+boolean CV3DDevice::SelfTestWcPool (void)
+{
+	const boolean bWasReady = m_bWcPoolReady;
+	if (!bWasReady)
+	{
+		InitWcPool ();
+	}
+	if (!m_bWcPoolReady || m_pWcPoolBase == 0 || m_pPoolFreeSpans == 0 || m_nWcPoolPages < 256U)
+	{
+		return FALSE;
+	}
+
+	u32 nPage = 0U;
+	if (!AllocSpan (m_pPoolFreeSpans, &m_nPoolFreeSpanCount, V3D_MAX_POOL_SPANS,
+			256U, 256U, &nPage))
+	{
+		if (!bWasReady) { ShutdownWcPool (); }
+		return FALSE;
+	}
+
+	// Verify Normal-NC (Write-Combine) supports unaligned 64-bit writes & reads
+	// without Alignment Fault (unlike Device memory).
+	volatile u8 *pBase = m_pWcPoolBase + ((size_t) nPage << V3D_MMU_PAGE_SHIFT);
+	u64 nPattern = 0x1122334455667788ULL;
+	memcpy ((void *) (pBase + 3U), &nPattern, sizeof (nPattern));
+	DataSyncBarrier ();
+	u64 nReadBack = 0ULL;
+	memcpy (&nReadBack, (const void *) (pBase + 3U), sizeof (nReadBack));
+
+	FreeSpan (m_pPoolFreeSpans, &m_nPoolFreeSpanCount, V3D_MAX_POOL_SPANS, nPage, 256U);
+	if (!bWasReady)
+	{
+		ShutdownWcPool ();
+	}
+
+	return (nReadBack == nPattern) ? TRUE : FALSE;
+}
+
+boolean CV3DDevice::AllocSpan (TVASpan *pSpans, u32 *pSpanCount, u32 nMaxSpans,
+			       u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage)
 {
 	assert (nPageCount > 0U);
 	assert (nAlignPages >= 1U && (nAlignPages & (nAlignPages - 1U)) == 0U);
 
-	for (u32 i = 0U; i < m_nFreeSpanCount; ++i)
+	u32 nCount = *pSpanCount;
+	for (u32 i = 0U; i < nCount; ++i)
 	{
-		const u32 nSpanStart = m_FreeSpans[i].nStartPage;
-		const u32 nSpanEnd   = nSpanStart + m_FreeSpans[i].nPageCount;
+		const u32 nSpanStart = pSpans[i].nStartPage;
+		const u32 nSpanEnd   = nSpanStart + pSpans[i].nPageCount;
 		const u32 nAligned   = (nSpanStart + nAlignPages - 1U) & ~(nAlignPages - 1U);
 
 		if (nAligned < nSpanStart || nAligned + nPageCount > nSpanEnd)
@@ -732,37 +1018,38 @@ boolean CV3DDevice::AllocVA (u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage
 
 		if (nPrefix > 0U && nSuffix > 0U)
 		{
-			if (m_nFreeSpanCount >= V3D_MAX_VA_SPANS)
+			if (nCount >= nMaxSpans)
 			{
 				continue;
 			}
-			for (u32 j = m_nFreeSpanCount; j > i + 1U; --j)
+			for (u32 j = nCount; j > i + 1U; --j)
 			{
-				m_FreeSpans[j] = m_FreeSpans[j - 1U];
+				pSpans[j] = pSpans[j - 1U];
 			}
-			m_FreeSpans[i].nPageCount     = nPrefix;
-			m_FreeSpans[i + 1U].nStartPage = nAligned + nPageCount;
-			m_FreeSpans[i + 1U].nPageCount = nSuffix;
-			m_nFreeSpanCount++;
+			pSpans[i].nPageCount     = nPrefix;
+			pSpans[i + 1U].nStartPage = nAligned + nPageCount;
+			pSpans[i + 1U].nPageCount = nSuffix;
+			nCount++;
 		}
 		else if (nPrefix > 0U)
 		{
-			m_FreeSpans[i].nPageCount = nPrefix;
+			pSpans[i].nPageCount = nPrefix;
 		}
 		else if (nSuffix > 0U)
 		{
-			m_FreeSpans[i].nStartPage = nAligned + nPageCount;
-			m_FreeSpans[i].nPageCount = nSuffix;
+			pSpans[i].nStartPage = nAligned + nPageCount;
+			pSpans[i].nPageCount = nSuffix;
 		}
 		else
 		{
-			for (u32 j = i; j + 1U < m_nFreeSpanCount; ++j)
+			for (u32 j = i; j + 1U < nCount; ++j)
 			{
-				m_FreeSpans[j] = m_FreeSpans[j + 1U];
+				pSpans[j] = pSpans[j + 1U];
 			}
-			m_nFreeSpanCount--;
+			nCount--;
 		}
 
+		*pSpanCount    = nCount;
 		*pOutStartPage = nAligned;
 		return TRUE;
 	}
@@ -770,53 +1057,69 @@ boolean CV3DDevice::AllocVA (u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage
 	return FALSE;
 }
 
-void CV3DDevice::FreeVA (u32 nStartPage, u32 nPageCount)
+void CV3DDevice::FreeSpan (TVASpan *pSpans, u32 *pSpanCount, u32 nMaxSpans,
+			   u32 nStartPage, u32 nPageCount)
 {
 	if (nPageCount == 0U)
 	{
 		return;
 	}
 
-	u32 nPos = 0U;
-	while (nPos < m_nFreeSpanCount && m_FreeSpans[nPos].nStartPage < nStartPage)
+	u32 nCount = *pSpanCount;
+	u32 nPos   = 0U;
+	while (nPos < nCount && pSpans[nPos].nStartPage < nStartPage)
 	{
 		++nPos;
 	}
 
 	const boolean bMergePrev = (nPos > 0U) &&
-				   (m_FreeSpans[nPos - 1U].nStartPage +
-				    m_FreeSpans[nPos - 1U].nPageCount == nStartPage);
-	const boolean bMergeNext = (nPos < m_nFreeSpanCount) &&
-				   (nStartPage + nPageCount == m_FreeSpans[nPos].nStartPage);
+				   (pSpans[nPos - 1U].nStartPage +
+				    pSpans[nPos - 1U].nPageCount == nStartPage);
+	const boolean bMergeNext = (nPos < nCount) &&
+				   (nStartPage + nPageCount == pSpans[nPos].nStartPage);
 
 	if (bMergePrev && bMergeNext)
 	{
-		m_FreeSpans[nPos - 1U].nPageCount += nPageCount + m_FreeSpans[nPos].nPageCount;
-		for (u32 j = nPos; j + 1U < m_nFreeSpanCount; ++j)
+		pSpans[nPos - 1U].nPageCount += nPageCount + pSpans[nPos].nPageCount;
+		for (u32 j = nPos; j + 1U < nCount; ++j)
 		{
-			m_FreeSpans[j] = m_FreeSpans[j + 1U];
+			pSpans[j] = pSpans[j + 1U];
 		}
-		m_nFreeSpanCount--;
+		nCount--;
 	}
 	else if (bMergePrev)
 	{
-		m_FreeSpans[nPos - 1U].nPageCount += nPageCount;
+		pSpans[nPos - 1U].nPageCount += nPageCount;
 	}
 	else if (bMergeNext)
 	{
-		m_FreeSpans[nPos].nStartPage = nStartPage;
-		m_FreeSpans[nPos].nPageCount += nPageCount;
+		pSpans[nPos].nStartPage = nStartPage;
+		pSpans[nPos].nPageCount += nPageCount;
 	}
-	else if (m_nFreeSpanCount < V3D_MAX_VA_SPANS)
+	else if (nCount < nMaxSpans)
 	{
-		for (u32 j = m_nFreeSpanCount; j > nPos; --j)
+		for (u32 j = nCount; j > nPos; --j)
 		{
-			m_FreeSpans[j] = m_FreeSpans[j - 1U];
+			pSpans[j] = pSpans[j - 1U];
 		}
-		m_FreeSpans[nPos].nStartPage = nStartPage;
-		m_FreeSpans[nPos].nPageCount = nPageCount;
-		m_nFreeSpanCount++;
+		pSpans[nPos].nStartPage = nStartPage;
+		pSpans[nPos].nPageCount = nPageCount;
+		nCount++;
 	}
+
+	*pSpanCount = nCount;
+}
+
+boolean CV3DDevice::AllocVA (u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage)
+{
+	return AllocSpan (m_pFreeSpans, &m_nFreeSpanCount, V3D_MAX_VA_SPANS,
+			  nPageCount, nAlignPages, pOutStartPage);
+}
+
+void CV3DDevice::FreeVA (u32 nStartPage, u32 nPageCount)
+{
+	FreeSpan (m_pFreeSpans, &m_nFreeSpanCount, V3D_MAX_VA_SPANS,
+		  nStartPage, nPageCount);
 }
 
 boolean CV3DDevice::InsertPTEs (u32 nStartPage, uintptr ulPhysAddr, u32 nSize)
@@ -896,11 +1199,13 @@ boolean CV3DDevice::CreateBO (u32 nSize, TV3DBufferObject *pOutBO)
 	}
 
 	u32 nSlot = V3D_MAX_BOS;
-	for (u32 i = 0U; i < V3D_MAX_BOS; ++i)
+	for (u32 k = 0U; k < V3D_MAX_BOS; ++k)
 	{
-		if (m_BOs[i].nHandle == 0U)
+		const u32 i = (m_nNextBoHint + k) & (V3D_MAX_BOS - 1U);
+		if (m_pBOs[i].nHandle == 0U)
 		{
 			nSlot = i;
+			m_nNextBoHint = (i + 1U) & (V3D_MAX_BOS - 1U);
 			break;
 		}
 	}
@@ -909,40 +1214,82 @@ boolean CV3DDevice::CreateBO (u32 nSize, TV3DBufferObject *pOutBO)
 		return FALSE;
 	}
 
-	void *pRaw = 0;
-	void *pCpu = AllocPhysAligned (nAlignedSize, nAlignBytes, &pRaw);
-	if (pCpu == 0)
+	void   *pRaw         = 0;
+	void   *pCpu         = 0;
+	u32     nPoolPage    = 0U;
+	boolean bNonCache    = FALSE;
+
+	if (m_bWcPoolReady &&
+	    AllocSpan (m_pPoolFreeSpans, &m_nPoolFreeSpanCount, V3D_MAX_POOL_SPANS,
+		       nPageCount, nAlignPages, &nPoolPage))
 	{
-		return FALSE;
+		pCpu      = (void *) (m_pWcPoolBase + ((size_t) nPoolPage << V3D_MMU_PAGE_SHIFT));
+		bNonCache = TRUE;
+	}
+	else
+	{
+		pCpu = AllocPhysAligned (nAlignedSize, nAlignBytes, &pRaw);
+		if (pCpu == 0)
+		{
+			return FALSE;
+		}
 	}
 
 	u32 nStartPage = 0U;
 	if (!AllocVA (nPageCount, nAlignPages, &nStartPage))
 	{
-		CMemorySystem::HeapFree (pRaw);
+		if (bNonCache)
+		{
+			FreeSpan (m_pPoolFreeSpans, &m_nPoolFreeSpanCount, V3D_MAX_POOL_SPANS,
+				  nPoolPage, nPageCount);
+		}
+		else
+		{
+			CMemorySystem::HeapFree (pRaw);
+		}
 		return FALSE;
 	}
 
 	memset (pCpu, 0, nAlignedSize);
-	CleanCacheRange (pCpu, nAlignedSize);
-	InvalidateCacheRange (pCpu, nAlignedSize);
+	if (bNonCache)
+	{
+		DataSyncBarrier ();
+	}
+	else
+	{
+		CleanCacheRange (pCpu, nAlignedSize);
+		InvalidateCacheRange (pCpu, nAlignedSize);
+	}
 
 	if (!InsertPTEs (nStartPage, (uintptr) pCpu, nAlignedSize))
 	{
 		FreeVA (nStartPage, nPageCount);
-		CMemorySystem::HeapFree (pRaw);
+		if (bNonCache)
+		{
+			FreeSpan (m_pPoolFreeSpans, &m_nPoolFreeSpanCount, V3D_MAX_POOL_SPANS,
+				  nPoolPage, nPageCount);
+		}
+		else
+		{
+			CMemorySystem::HeapFree (pRaw);
+		}
 		return FALSE;
 	}
 
-	TV3DBufferObject &BO = m_BOs[nSlot];
-	BO.nHandle    = nSlot + 1U;
-	BO.nStartPage = nStartPage;
-	BO.nPageCount = nPageCount;
-	BO.nSize      = nAlignedSize;
-	BO.nGpuOffset = nStartPage << V3D_MMU_PAGE_SHIFT;
-	BO.pRawAlloc  = pRaw;
-	BO.pCpuAddr   = pCpu;
-	BO.bImported  = FALSE;
+	TV3DBufferObject &BO = m_pBOs[nSlot];
+	BO.nHandle        = nSlot + 1U;
+	BO.nStartPage     = nStartPage;
+	BO.nPageCount     = nPageCount;
+	BO.nSize          = nAlignedSize;
+	BO.nGpuOffset     = nStartPage << V3D_MMU_PAGE_SHIFT;
+	BO.nPoolStartPage = nPoolPage;
+	BO.pRawAlloc      = pRaw;
+	BO.pCpuAddr       = pCpu;
+	BO.bImported      = FALSE;
+	BO.bNonCacheable  = bNonCache;
+
+	m_nCreateBoCount++;
+	m_nActiveBoCount++;
 
 	*pOutBO = BO;
 	return TRUE;
@@ -964,11 +1311,13 @@ boolean CV3DDevice::ImportExternalBO (void *pPhysAlignedAddr, u32 nSize, TV3DBuf
 	const u32 nPageCount   = nAlignedSize >> V3D_MMU_PAGE_SHIFT;
 
 	u32 nSlot = V3D_MAX_BOS;
-	for (u32 i = 0U; i < V3D_MAX_BOS; ++i)
+	for (u32 k = 0U; k < V3D_MAX_BOS; ++k)
 	{
-		if (m_BOs[i].nHandle == 0U)
+		const u32 i = (m_nNextBoHint + k) & (V3D_MAX_BOS - 1U);
+		if (m_pBOs[i].nHandle == 0U)
 		{
 			nSlot = i;
+			m_nNextBoHint = (i + 1U) & (V3D_MAX_BOS - 1U);
 			break;
 		}
 	}
@@ -989,15 +1338,19 @@ boolean CV3DDevice::ImportExternalBO (void *pPhysAlignedAddr, u32 nSize, TV3DBuf
 		return FALSE;
 	}
 
-	TV3DBufferObject &BO = m_BOs[nSlot];
-	BO.nHandle    = nSlot + 1U;
-	BO.nStartPage = nStartPage;
-	BO.nPageCount = nPageCount;
-	BO.nSize      = nAlignedSize;
-	BO.nGpuOffset = nStartPage << V3D_MMU_PAGE_SHIFT;
-	BO.pRawAlloc  = 0;
-	BO.pCpuAddr   = pPhysAlignedAddr;
-	BO.bImported  = TRUE;
+	TV3DBufferObject &BO = m_pBOs[nSlot];
+	BO.nHandle        = nSlot + 1U;
+	BO.nStartPage     = nStartPage;
+	BO.nPageCount     = nPageCount;
+	BO.nSize          = nAlignedSize;
+	BO.nGpuOffset     = nStartPage << V3D_MMU_PAGE_SHIFT;
+	BO.nPoolStartPage = 0U;
+	BO.pRawAlloc      = 0;
+	BO.pCpuAddr       = pPhysAlignedAddr;
+	BO.bImported      = TRUE;
+	BO.bNonCacheable  = FALSE;
+
+	m_nActiveBoCount++;
 
 	*pOutBO = BO;
 	return TRUE;
@@ -1005,12 +1358,12 @@ boolean CV3DDevice::ImportExternalBO (void *pPhysAlignedAddr, u32 nSize, TV3DBuf
 
 boolean CV3DDevice::DestroyBO (u32 nHandle)
 {
-	if (!m_bInitialized || nHandle == 0U || nHandle > V3D_MAX_BOS)
+	if (!m_bInitialized || m_pBOs == 0 || nHandle == 0U || nHandle > V3D_MAX_BOS)
 	{
 		return FALSE;
 	}
 
-	TV3DBufferObject &BO = m_BOs[nHandle - 1U];
+	TV3DBufferObject &BO = m_pBOs[nHandle - 1U];
 	if (BO.nHandle == 0U)
 	{
 		return FALSE;
@@ -1019,29 +1372,43 @@ boolean CV3DDevice::DestroyBO (u32 nHandle)
 	boolean bOk = RemovePTEs (BO.nStartPage, BO.nPageCount);
 	FreeVA (BO.nStartPage, BO.nPageCount);
 
-	if (!BO.bImported && BO.pRawAlloc != 0)
+	if (!BO.bImported)
 	{
-		CMemorySystem::HeapFree (BO.pRawAlloc);
+		if (BO.bNonCacheable)
+		{
+			FreeSpan (m_pPoolFreeSpans, &m_nPoolFreeSpanCount, V3D_MAX_POOL_SPANS,
+				  BO.nPoolStartPage, BO.nPageCount);
+		}
+		else if (BO.pRawAlloc != 0)
+		{
+			CMemorySystem::HeapFree (BO.pRawAlloc);
+		}
 	}
 
 	memset (&BO, 0, sizeof BO);
+	if (m_nActiveBoCount > 0U)
+	{
+		m_nActiveBoCount--;
+	}
 	return bOk;
 }
 
 const TV3DBufferObject *CV3DDevice::LookupBO (u32 nHandle) const
 {
-	if (nHandle == 0U || nHandle > V3D_MAX_BOS)
+	if (m_pBOs == 0 || nHandle == 0U || nHandle > V3D_MAX_BOS)
 	{
 		return 0;
 	}
 
-	const TV3DBufferObject &BO = m_BOs[nHandle - 1U];
+	const TV3DBufferObject &BO = m_pBOs[nHandle - 1U];
 	return (BO.nHandle == nHandle) ? &BO : 0;
 }
 
 void CV3DDevice::SyncBOForGPU (const TV3DBufferObject &BO) const
 {
-	if (BO.pCpuAddr != 0 && BO.nSize > 0U)
+	// Normal Non-Cacheable (Write-Combine) BOs bypass ARM L1/L2 caches;
+	// SubmitCL/SubmitTFU/SubmitCSD issue DataSyncBarrier() before kicking hardware.
+	if (!BO.bNonCacheable && BO.pCpuAddr != 0 && BO.nSize > 0U)
 	{
 		CleanCacheRange (BO.pCpuAddr, BO.nSize);
 	}
@@ -1049,7 +1416,7 @@ void CV3DDevice::SyncBOForGPU (const TV3DBufferObject &BO) const
 
 void CV3DDevice::SyncBOForCPU (const TV3DBufferObject &BO) const
 {
-	if (BO.pCpuAddr != 0 && BO.nSize > 0U)
+	if (!BO.bNonCacheable && BO.pCpuAddr != 0 && BO.nSize > 0U)
 	{
 		InvalidateCacheRange (BO.pCpuAddr, BO.nSize);
 	}
@@ -1300,12 +1667,15 @@ boolean CV3DDevice::SubmitCL (const TV3DSubmitCL &Args, unsigned nTimeoutMs)
 		return FALSE;
 	}
 
+	m_nSubmitClCount++;
+
 	u32 OomHandles[V3D_MAX_OOM_BOS];
 	u32 nOomCount = 0U;
 	boolean bOk   = TRUE;
 
 	if (Args.nBclStart != Args.nBclEnd)
 	{
+		const u64 nT0 = CTimer::GetClockTicks64 ();
 		m_bBinDone   = FALSE;
 		m_bBinnerOOM = FALSE;
 		WriteCore0 (V3D_PTB_BPOS, 0U);
@@ -1332,10 +1702,16 @@ boolean CV3DDevice::SubmitCL (const TV3DSubmitCL &Args, unsigned nTimeoutMs)
 			Reset ();
 			bOk = FALSE;
 		}
+		const u64 nT1 = CTimer::GetClockTicks64 ();
+		if (nT1 >= nT0)
+		{
+			m_nTotalBclUs += (nT1 - nT0);
+		}
 	}
 
 	if (bOk && Args.nRclStart != Args.nRclEnd)
 	{
+		const u64 nT0 = CTimer::GetClockTicks64 ();
 		m_bRenderDone = FALSE;
 		InvalidateCaches ();
 
@@ -1350,13 +1726,24 @@ boolean CV3DDevice::SubmitCL (const TV3DSubmitCL &Args, unsigned nTimeoutMs)
 			Reset ();
 			bOk = FALSE;
 		}
+		const u64 nT1 = CTimer::GetClockTicks64 ();
+		if (nT1 >= nT0)
+		{
+			m_nTotalRclUs += (nT1 - nT0);
+		}
 	}
 
 	if (bOk && (Args.nFlags & V3D_SUBMIT_CL_FLUSH_CACHE) != 0U)
 	{
+		const u64 nT0 = CTimer::GetClockTicks64 ();
 		if (!CleanCaches ())
 		{
 			bOk = FALSE;
+		}
+		const u64 nT1 = CTimer::GetClockTicks64 ();
+		if (nT1 >= nT0)
+		{
+			m_nTotalCleanUs += (nT1 - nT0);
 		}
 	}
 

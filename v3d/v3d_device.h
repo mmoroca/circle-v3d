@@ -28,8 +28,9 @@
 #include <v3d/v3d_regs.h>
 #include <v3d/v3d_uapi.h>
 
-#define V3D_MAX_BOS		1024U
-#define V3D_MAX_VA_SPANS	512U
+#define V3D_MAX_BOS		4096U
+#define V3D_MAX_VA_SPANS	2048U
+#define V3D_MAX_POOL_SPANS	2048U
 #define V3D_MAX_OOM_BOS		16U
 
 struct TV3DHardwareInfo
@@ -70,9 +71,11 @@ struct TV3DBufferObject
 	u32	nPageCount;		// Size in 4 KiB pages
 	u32	nSize;			// Byte size (multiple of 4 KiB)
 	u32	nGpuOffset;		// GPU virtual address (nStartPage << 12)
-	void   *pRawAlloc;		// Backing heap pointer (0 if imported)
+	u32	nPoolStartPage;		// Start page inside WC pool (if bNonCacheable)
+	void   *pRawAlloc;		// Backing heap pointer (0 if imported or pooled)
 	void   *pCpuAddr;		// 4 KiB+ aligned CPU pointer (VA == PA)
 	boolean	bImported;		// TRUE if backed by external memory
+	boolean	bNonCacheable;		// TRUE if backed by Normal-NC (Write-Combine) pool
 };
 
 struct TV3DSelfTestResult
@@ -133,6 +136,10 @@ public:
 	// Phase-0 hardware verification: ID, caches, MMU/BO, and real GIC IRQs.
 	boolean RunSelfTest (TV3DSelfTestResult *pResult = 0);
 
+	// Write-Combine (Normal-NC) BO pool status and standalone MMU remap self-test.
+	boolean IsWcPoolActive (void) const { return m_bWcPoolReady; }
+	boolean SelfTestWcPool (void);
+
 	// Diagnostics / counters.
 	u32 GetResetCounter (void) const { return m_nResetCounter; }
 	u32 GetBinIrqCount (void) const { return m_nBinIrqCount; }
@@ -144,6 +151,13 @@ public:
 	u32 GetLastMmuFaultAddr (void) const { return m_nLastMmuFaultAddr; }
 	u32 GetLastMmuFaultId (void) const { return m_nLastMmuFaultId; }
 	u32 GetLastMmuFaultStatus (void) const { return m_nLastMmuFaultSts; }
+	u32 GetSubmitClCount (void) const { return m_nSubmitClCount; }
+	u32 GetCreateBoCount (void) const { return m_nCreateBoCount; }
+	u32 GetActiveBoCount (void) const { return m_nActiveBoCount; }
+	u64 GetTotalBclUs (void) const { return m_nTotalBclUs; }
+	u64 GetTotalRclUs (void) const { return m_nTotalRclUs; }
+	u64 GetTotalCleanUs (void) const { return m_nTotalCleanUs; }
+	u64 GetTotalMmuFlushUs (void) const { return m_nTotalMmuFlushUs; }
 
 	// Low-level MMIO accessors (for diagnostics and bring-up inspection).
 	u32 ReadHub (u32 nOffset) const;
@@ -179,6 +193,13 @@ private:
 	boolean AllocVA (u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage);
 	void FreeVA (u32 nStartPage, u32 nPageCount);
 
+	void InitWcPool (void);
+	void ShutdownWcPool (void);
+	static boolean AllocSpan (TVASpan *pSpans, u32 *pSpanCount, u32 nMaxSpans,
+				  u32 nPageCount, u32 nAlignPages, u32 *pOutStartPage);
+	static void FreeSpan (TVASpan *pSpans, u32 *pSpanCount, u32 nMaxSpans,
+			      u32 nStartPage, u32 nPageCount);
+
 	boolean ConnectIRQs (void);
 	void DisconnectIRQs (void);
 	void EnableHardwareIRQs (void);
@@ -207,10 +228,20 @@ private:
 	void		       *m_pScratchRaw;
 	void		       *m_pScratchPage;
 
-	// GPU VA space free list and BO table
-	TVASpan			m_FreeSpans[V3D_MAX_VA_SPANS];
+	// Write-Combine (Normal Non-Cacheable) BO pool for zero-flush GPU coherency
+	void		       *m_pWcPoolRaw;
+	u8		       *m_pWcPoolBase;
+	u32			m_nWcPoolPages;
+	boolean			m_bWcPoolReady;
+	TVASpan		       *m_pPoolFreeSpans;
+	u32			m_nPoolFreeSpanCount;
+
+	// GPU VA space free list and BO table (heap-allocated so CV3DDevice stays
+	// small enough to live inside CKernel on Circle's 128 KiB main stack)
+	TVASpan		       *m_pFreeSpans;
 	u32			m_nFreeSpanCount;
-	TV3DBufferObject	m_BOs[V3D_MAX_BOS];
+	u32			m_nNextBoHint;
+	TV3DBufferObject       *m_pBOs;
 
 	// IRQ completion flags and diagnostic counters
 	volatile boolean	m_bBinDone;
@@ -231,6 +262,13 @@ private:
 	volatile u32		m_nLastMmuFaultSts;
 
 	u32			m_nResetCounter;
+	u32			m_nSubmitClCount;
+	u32			m_nCreateBoCount;
+	u32			m_nActiveBoCount;
+	u64			m_nTotalBclUs;
+	u64			m_nTotalRclUs;
+	u64			m_nTotalCleanUs;
+	u64			m_nTotalMmuFlushUs;
 };
 
 #endif

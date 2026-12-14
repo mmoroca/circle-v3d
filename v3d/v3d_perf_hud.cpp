@@ -44,11 +44,20 @@ CV3DPerfHud::CV3DPerfHud (void)
 	m_ArmMhz (0U),
 	m_V3dMhz (0U),
 	m_TempMilliC (0U),
-	m_FreeRamMiB (0U)
+	m_FreeRamMiB (0U),
+	m_pScratch (0),
+	m_nScratchPixels (0U)
 {
 	memset (m_HistFrameUs, 0, sizeof (m_HistFrameUs));
 	memset (m_HistCpuUs, 0, sizeof (m_HistCpuUs));
 	memset (m_HistGpuUs, 0, sizeof (m_HistGpuUs));
+}
+
+CV3DPerfHud::~CV3DPerfHud (void)
+{
+	delete[] m_pScratch;
+	m_pScratch = 0;
+	m_nScratchPixels = 0U;
 }
 
 void CV3DPerfHud::BindDevice (const CV3DDevice *pDevice)
@@ -315,9 +324,23 @@ void CV3DPerfHud::Draw (uint8_t *pBackBuf, uint32_t width, uint32_t height, uint
 	const uint32_t bg     = 0xFF0E1420U;
 	const uint32_t border = 0xFF2B4C7EU;
 
+	// Circle maps VideoCore framebuffer RAM as Device memory (ATTRINDX_DEVICE),
+	// so scattered per-pixel / per-glyph writes directly to pBackBuf stall on
+	// every store. Render into a cached RAM scratch bar first, then bulk-copy.
+	const uint32_t needPixels = width * kBarHeight;
+	if (needPixels > m_nScratchPixels && width <= 4096U)
+	{
+		delete[] m_pScratch;
+		m_pScratch = new uint32_t[needPixels];
+		m_nScratchPixels = (m_pScratch != 0) ? needPixels : 0U;
+	}
+
+	uint8_t *pTarget      = (m_pScratch != 0) ? (uint8_t *) m_pScratch : pBackBuf;
+	const uint32_t tPitch = (m_pScratch != 0) ? (width * 4U) : pitch;
+
 	for (uint32_t y = 0U; y < kBarHeight; ++y)
 	{
-		uint32_t *pRow = (uint32_t *) (pBackBuf + (size_t) y * pitch);
+		uint32_t *pRow = (uint32_t *) (pTarget + (size_t) y * tPitch);
 		const uint32_t col = (y == kBarHeight - 1U) ? border : bg;
 		for (uint32_t x = 0U; x < width; ++x)
 		{
@@ -360,13 +383,30 @@ void CV3DPerfHud::Draw (uint8_t *pBackBuf, uint32_t width, uint32_t height, uint
 	const bool showGraph = (width >= 760U);
 	const uint32_t textLimitW = showGraph ? (width - 144U) : width;
 
-	DrawText (pBackBuf, textLimitW, height, pitch, 10U,  4U, pTitleLine, 0xFF9CE8FFU, bg);
-	DrawText (pBackBuf, textLimitW, height, pitch, 10U, 21U, line2,      0xFFF2F6FCU, bg);
-	DrawText (pBackBuf, textLimitW, height, pitch, 10U, 38U, line3,      0xFFB6C6DCU, bg);
+	DrawText (pTarget, textLimitW, kBarHeight, tPitch, 10U,  4U, pTitleLine, 0xFF9CE8FFU, bg);
+	DrawText (pTarget, textLimitW, kBarHeight, tPitch, 10U, 21U, line2,      0xFFF2F6FCU, bg);
+	DrawText (pTarget, textLimitW, kBarHeight, tPitch, 10U, 38U, line3,      0xFFB6C6DCU, bg);
 
 	if (showGraph)
 	{
-		DrawSparkline (pBackBuf, width, height, pitch, width - 138U, 6U, 130U, 46U);
+		DrawSparkline (pTarget, width, kBarHeight, tPitch, width - 138U, 6U, 130U, 46U);
+	}
+
+	if (m_pScratch != 0)
+	{
+		const size_t rowBytes = (size_t) width * 4U;
+		if (pitch == rowBytes)
+		{
+			memcpy (pBackBuf, m_pScratch, rowBytes * kBarHeight);
+		}
+		else
+		{
+			for (uint32_t y = 0U; y < kBarHeight; ++y)
+			{
+				memcpy (pBackBuf + (size_t) y * pitch,
+					pTarget + (size_t) y * rowBytes, rowBytes);
+			}
+		}
 	}
 }
 
